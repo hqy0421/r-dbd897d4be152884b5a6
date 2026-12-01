@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strconv"
 	"time"
 
 	"servicefederator/internal/store"
@@ -46,7 +47,7 @@ func (a *Auditor) Run(ctx context.Context) (Report, error) {
 	defer tx.Rollback()
 	checks := []func(context.Context, *sql.Tx) ([]Finding, error){
 		checkOutboxWatermarks, checkInboxWatermarks, checkImportSources, checkOrphanEndpointSources,
-		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts,
+		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkMaintenanceBinding, checkReceipts,
 	}
 	for _, check := range checks {
 		findings, err := check(ctx, tx)
@@ -233,6 +234,55 @@ func checkProbeOwnership(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
 			return nil, err
 		}
 		findings = append(findings, Finding{Code: "ACTIVE_ORPHAN_PROBE", Severity: SeverityWarning, Object: key, Detail: "unexpired probe has no active endpoint source"})
+	}
+	return findings, rows.Err()
+}
+
+func checkMaintenanceBinding(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT m.namespace,m.name,m.endpoint_uid,m.instance_generation,m.until_at,m.revoked_at,
+		ie.import_id,ie.instance_generation
+		FROM maintenance m LEFT JOIN imports i ON i.namespace=m.namespace AND i.name=m.name
+		LEFT JOIN import_endpoints ie ON ie.import_id=i.id AND ie.uid=m.endpoint_uid`)
+	if err != nil {
+		return nil, fmt.Errorf("audit maintenance: %w", err)
+	}
+	defer rows.Close()
+	now := time.Now().UTC()
+	var findings []Finding
+	for rows.Next() {
+		var namespace, name, endpoint, untilText string
+		var generation int64
+		var revokedText, importID, projectedGenerationText sql.NullString
+		if err := rows.Scan(&namespace, &name, &endpoint, &generation, &untilText, &revokedText, &importID, &projectedGenerationText); err != nil {
+			return nil, err
+		}
+		object := namespace + "/" + name + "/" + endpoint + "/" + fmt.Sprint(generation)
+		until, err := time.Parse(time.RFC3339Nano, untilText)
+		if err != nil {
+			return nil, err
+		}
+		active := until.After(now) && !revokedText.Valid
+		if until.Before(now) && !revokedText.Valid {
+			findings = append(findings, Finding{Code: "MAINTENANCE_EXPIRED_PENDING_LIFT", Severity: SeverityWarning, Object: object,
+				Detail: "hold expired but was never revoked; use still requires a live healthy lease"})
+		}
+		if !importID.Valid {
+			if active {
+				findings = append(findings, Finding{Code: "MAINTENANCE_NOT_PROJECTED", Severity: SeverityWarning, Object: object,
+					Detail: "active hold targets an instance that is no longer in any import projection"})
+			}
+			continue
+		}
+		if active && projectedGenerationText.Valid {
+			projectedGeneration, parseErr := strconv.ParseInt(projectedGenerationText.String, 10, 64)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			if projectedGeneration != generation {
+				findings = append(findings, Finding{Code: "MAINTENANCE_GENERATION_MISMATCH", Severity: SeverityWarning, Object: object,
+					Detail: fmt.Sprintf("active hold binds generation %d while the projection now uses %d; the hold does not follow address reuse", generation, projectedGeneration)})
+			}
+		}
 	}
 	return findings, rows.Err()
 }

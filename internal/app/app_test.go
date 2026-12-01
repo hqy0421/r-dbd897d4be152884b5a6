@@ -87,6 +87,118 @@ func TestProjectionFailureDoesNotAcknowledgeMessage(t *testing.T) {
 	}
 }
 
+func TestMaintenanceDetachesOnlyTheSelectedConsumer(t *testing.T) {
+	producerStore := openStore(t, "producer")
+	eastStore := openStore(t, "consumer-east")
+	westStore := openStore(t, "consumer-west")
+	producer := app.New(app.Config{Store: producerStore})
+	east := app.New(app.Config{Store: eastStore})
+	west := app.New(app.Config{Store: westStore})
+	eastServer := httptest.NewServer(east.Handler())
+	defer eastServer.Close()
+	westServer := httptest.NewServer(west.Handler())
+	defer westServer.Close()
+	for peer, url := range map[string]string{"consumer-east": eastServer.URL, "consumer-west": westServer.URL} {
+		putJSON(t, producer.Handler(), "/v1/peers/"+peer, map[string]any{"base_url": url, "priority": 100}, http.StatusOK)
+	}
+	postJSON(t, producer.Handler(), "/v1/services", map[string]any{"uid": "catalog-uid", "namespace": "default", "name": "catalog", "generation": 1,
+		"ports":     []map[string]any{{"name": "http", "protocol": "http", "port": 80, "target_port": 18081}},
+		"endpoints": []map[string]any{{"uid": "catalog-1", "host": "127.0.0.1", "instance_generation": 1}}}, http.StatusCreated)
+	postJSON(t, producer.Handler(), "/v1/exports/catalog-uid", map[string]any{"peers": []string{"consumer-east", "consumer-west"}}, http.StatusCreated)
+	for _, peer := range []string{"consumer-east", "consumer-west"} {
+		postJSON(t, producer.Handler(), "/v1/exchange/sync/"+peer, map[string]any{}, http.StatusOK)
+	}
+	start := map[string]any{"endpoint_uid": "catalog-1", "instance_generation": 1, "duration_seconds": 60, "reason": "rolling restart"}
+	if status := requestStatus(t, east.Handler(), http.MethodPost, "/v1/imports/default/catalog/maintenance", start); status != http.StatusCreated {
+		t.Fatalf("start maintenance status=%d", status)
+	}
+	var eastImport, westImport store.Import
+	decodeInto(t, getJSON(t, east.Handler(), "/v1/imports/default/catalog", http.StatusOK), &eastImport)
+	decodeInto(t, getJSON(t, west.Handler(), "/v1/imports/default/catalog", http.StatusOK), &westImport)
+	if eastImport.Endpoints[0].Maintenance == nil || !eastImport.Endpoints[0].Maintenance.Active {
+		t.Fatalf("east did not record the hold: %+v", eastImport.Endpoints[0])
+	}
+	if westImport.Endpoints[0].Maintenance != nil {
+		t.Fatalf("west inherited another consumer's hold: %+v", westImport.Endpoints[0].Maintenance)
+	}
+	if status := requestStatus(t, east.Handler(), http.MethodDelete, "/v1/imports/default/catalog/maintenance/catalog-1/1", nil); status != http.StatusOK {
+		t.Fatalf("revoke maintenance status=%d", status)
+	}
+	var holds []store.Maintenance
+	decodeInto(t, getJSON(t, east.Handler(), "/v1/maintenance", http.StatusOK), &holds)
+	if len(holds) != 1 || holds[0].Phase != store.MaintenanceRevoked {
+		t.Fatalf("revoked hold not listed: %+v", holds)
+	}
+}
+
+func decodeInto(t *testing.T, body []byte, target any) {
+	t.Helper()
+	if err := json.Unmarshal(body, target); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+}
+
+func requestStatus(t *testing.T, handler http.Handler, method, path string, value any) int {
+	t.Helper()
+	var body bytes.Buffer
+	if value != nil {
+		if err := json.NewEncoder(&body).Encode(value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	request := httptest.NewRequest(method, path, &body)
+	request.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	return recorder.Code
+}
+
+func TestMaintenanceLifecycleOnOneConsumerLeavesWestAndAuditIntact(t *testing.T) {
+	producerStore := openStore(t, "producer")
+	eastStore := openStore(t, "consumer-east")
+	westStore := openStore(t, "consumer-west")
+	east := app.New(app.Config{Store: eastStore})
+	west := app.New(app.Config{Store: westStore})
+	eastServer := httptest.NewServer(east.Handler())
+	defer eastServer.Close()
+	westServer := httptest.NewServer(west.Handler())
+	defer westServer.Close()
+	exportTo := func(peers []string) {
+		producer := app.New(app.Config{Store: producerStore})
+		for peer, url := range map[string]string{"consumer-east": eastServer.URL, "consumer-west": westServer.URL} {
+			putJSON(t, producer.Handler(), "/v1/peers/"+peer, map[string]any{"base_url": url, "priority": 100}, http.StatusOK)
+		}
+		postJSON(t, producer.Handler(), "/v1/services", map[string]any{"uid": "catalog-uid", "namespace": "default", "name": "catalog", "generation": 1,
+			"ports":     []map[string]any{{"name": "http", "protocol": "http", "port": 80, "target_port": 18081}},
+			"endpoints": []map[string]any{{"uid": "catalog-1", "host": "127.0.0.1", "instance_generation": 1}}}, http.StatusCreated)
+		postJSON(t, producer.Handler(), "/v1/exports/catalog-uid", map[string]any{"peers": peers}, http.StatusCreated)
+		for _, peer := range peers {
+			postJSON(t, producer.Handler(), "/v1/exchange/sync/"+peer, map[string]any{}, http.StatusOK)
+		}
+	}
+	exportTo([]string{"consumer-east", "consumer-west"})
+	start := map[string]any{"endpoint_uid": "catalog-1", "instance_generation": 1, "duration_seconds": 60}
+	if status := requestStatus(t, east.Handler(), http.MethodPost, "/v1/imports/default/catalog/maintenance", start); status != http.StatusCreated {
+		t.Fatalf("start maintenance status=%d", status)
+	}
+	var report struct {
+		Findings []struct {
+			Code     string `json:"code"`
+			Object   string `json:"object"`
+			Severity string `json:"severity"`
+		} `json:"findings"`
+	}
+	decodeInto(t, getJSON(t, east.Handler(), "/v1/audit", http.StatusOK), &report)
+	if len(report.Findings) != 0 {
+		t.Fatalf("unexpected audit findings: %+v", report.Findings)
+	}
+	var westImport store.Import
+	decodeInto(t, getJSON(t, west.Handler(), "/v1/imports/default/catalog", http.StatusOK), &westImport)
+	if len(westImport.Endpoints) != 1 || westImport.Endpoints[0].Maintenance != nil {
+		t.Fatalf("west affected by east maintenance: %+v", westImport.Endpoints)
+	}
+}
+
 func openStore(t *testing.T, cluster string) *store.Store {
 	t.Helper()
 	value, err := store.Open(context.Background(), filepath.Join(t.TempDir(), cluster+".db"), cluster)

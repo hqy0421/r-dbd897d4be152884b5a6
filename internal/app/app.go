@@ -80,6 +80,9 @@ func (a *App) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/imports", a.listImports)
 	mux.HandleFunc("GET /v1/imports/{namespace}/{name}", a.getImport)
 	mux.HandleFunc("POST /v1/imports/{namespace}/{name}/probe", a.probeImport)
+	mux.HandleFunc("POST /v1/imports/{namespace}/{name}/maintenance", a.startMaintenance)
+	mux.HandleFunc("DELETE /v1/imports/{namespace}/{name}/maintenance/{uid}/{generation}", a.revokeMaintenance)
+	mux.HandleFunc("GET /v1/maintenance", a.listMaintenance)
 	mux.HandleFunc("GET /v1/receipts", a.receipts)
 	mux.HandleFunc("GET /v1/audit", a.audit)
 	mux.HandleFunc("GET /v1/faults", a.getFaults)
@@ -300,6 +303,69 @@ func (a *App) receipts(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, value)
 }
+func (a *App) startMaintenance(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		EndpointUID        string `json:"endpoint_uid"`
+		InstanceGeneration int64  `json:"instance_generation"`
+		Until              string `json:"until"`
+		DurationSeconds    int64  `json:"duration_seconds"`
+		Reason             string `json:"reason"`
+	}
+	if err := decodeJSON(r, &request); err != nil {
+		writeError(w, err)
+		return
+	}
+	if request.EndpointUID == "" || request.InstanceGeneration < 1 {
+		writeError(w, fmt.Errorf("endpoint_uid and instance_generation are required"))
+		return
+	}
+	if request.Until == "" && request.DurationSeconds < 1 {
+		writeError(w, fmt.Errorf("either until or duration_seconds is required"))
+		return
+	}
+	now := time.Now().UTC()
+	until := now.Add(time.Duration(request.DurationSeconds) * time.Second)
+	if request.Until != "" {
+		parsed, err := time.Parse(time.RFC3339Nano, request.Until)
+		if err != nil {
+			writeError(w, fmt.Errorf("until must be an RFC3339 timestamp"))
+			return
+		}
+		until = parsed
+	}
+	value, err := a.Store.StartMaintenance(r.Context(),
+		store.ServiceKey{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")},
+		store.MaintenanceStart{EndpointUID: request.EndpointUID, InstanceGeneration: request.InstanceGeneration,
+			Until: until, Reason: request.Reason}, now)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, value)
+}
+func (a *App) revokeMaintenance(w http.ResponseWriter, r *http.Request) {
+	generation, err := strconv.ParseInt(r.PathValue("generation"), 10, 64)
+	if err != nil || generation < 1 {
+		writeError(w, fmt.Errorf("instance_generation must be positive"))
+		return
+	}
+	value, err := a.Store.RevokeMaintenance(r.Context(),
+		store.ServiceKey{Namespace: r.PathValue("namespace"), Name: r.PathValue("name")},
+		r.PathValue("uid"), generation, time.Now().UTC())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
+func (a *App) listMaintenance(w http.ResponseWriter, r *http.Request) {
+	value, err := a.Store.ListMaintenance(r.Context(), time.Now().UTC())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, value)
+}
 func (a *App) audit(w http.ResponseWriter, r *http.Request) {
 	value, err := a.Audit.Run(r.Context())
 	if err != nil {
@@ -348,9 +414,9 @@ func writeError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	if errors.Is(err, store.ErrNotFound) {
 		status = http.StatusNotFound
-	} else if errors.Is(err, store.ErrStaleGeneration) || errors.Is(err, store.ErrSequenceGap) || errors.Is(err, store.ErrDigestMismatch) {
+	} else if errors.Is(err, store.ErrStaleGeneration) || errors.Is(err, store.ErrSequenceGap) || errors.Is(err, store.ErrDigestMismatch) || errors.Is(err, store.ErrMaintenanceActive) {
 		status = http.StatusConflict
-	} else if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "unsupported") {
+	} else if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "unsupported") || strings.Contains(err.Error(), "cannot") {
 		status = http.StatusBadRequest
 	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})

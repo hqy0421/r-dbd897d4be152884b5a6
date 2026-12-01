@@ -18,11 +18,12 @@ const (
 )
 
 var (
-	ErrNotFound        = errors.New("not found")
-	ErrStaleGeneration = errors.New("stale generation")
-	ErrSequenceGap     = errors.New("sequence gap")
-	ErrDigestMismatch  = errors.New("digest mismatch")
-	ErrClosed          = errors.New("store closed")
+	ErrNotFound          = errors.New("not found")
+	ErrStaleGeneration   = errors.New("stale generation")
+	ErrSequenceGap       = errors.New("sequence gap")
+	ErrDigestMismatch    = errors.New("digest mismatch")
+	ErrClosed            = errors.New("store closed")
+	ErrMaintenanceActive = errors.New("maintenance already active")
 )
 
 type Cluster struct {
@@ -310,11 +311,13 @@ type Import struct {
 }
 
 type ImportedEndpoint struct {
-	UID                string       `json:"uid"`
-	Host               string       `json:"host"`
-	InstanceGeneration int64        `json:"instance_generation"`
-	Sources            []string     `json:"sources"`
-	Health             *ProbeResult `json:"health,omitempty"`
+	UID                string             `json:"uid"`
+	Host               string             `json:"host"`
+	InstanceGeneration int64              `json:"instance_generation"`
+	Sources            []string           `json:"sources"`
+	Health             *ProbeResult       `json:"health,omitempty"`
+	Maintenance        *MaintenanceStatus `json:"maintenance,omitempty"`
+	Usable             bool               `json:"usable"`
 }
 
 type ProbeKey struct {
@@ -339,6 +342,61 @@ type ProbeResult struct {
 	CheckedAt    time.Time `json:"checked_at"`
 	LeaseUntil   time.Time `json:"lease_until"`
 	FailureCount int       `json:"failure_count"`
+}
+
+// Maintenance is a durable, consumer-local hold on one projected endpoint
+// instance. The binding is (namespace, name, endpoint UID, instance generation)
+// — the same instance identity the projection and probe leases already use.
+// A new process reusing the instance's address carries a new instance
+// generation, so it can never inherit the hold.
+type Maintenance struct {
+	Key                ServiceKey `json:"key"`
+	EndpointUID        string     `json:"endpoint_uid"`
+	InstanceGeneration int64      `json:"instance_generation"`
+	Reason             string     `json:"reason,omitempty"`
+	StartedAt          time.Time  `json:"started_at"`
+	Until              time.Time  `json:"until"`
+	RevokedAt          *time.Time `json:"revoked_at,omitempty"`
+	Active             bool       `json:"active"`
+	Phase              string     `json:"phase"`
+}
+
+// Maintenance phases. Active holds detach the instance from local use. Expired
+// and revoked holds no longer do, but restoration still requires the instance
+// to remain projected and to hold a live healthy probe lease.
+const (
+	MaintenanceActive  = "active"
+	MaintenanceExpired = "expired"
+	MaintenanceRevoked = "revoked"
+)
+
+func (m Maintenance) phaseAt(now time.Time) (string, bool) {
+	if m.RevokedAt != nil && !m.RevokedAt.IsZero() {
+		return MaintenanceRevoked, false
+	}
+	if !now.Before(m.Until) {
+		return MaintenanceExpired, false
+	}
+	return MaintenanceActive, true
+}
+
+// MaintenanceStatus is the read-model projection of a maintenance hold onto an
+// imported endpoint. It never changes whether the endpoint is probed; it only
+// decides whether local use is permitted.
+type MaintenanceStatus struct {
+	Phase     string     `json:"phase"`
+	Active    bool       `json:"active"`
+	Reason    string     `json:"reason,omitempty"`
+	StartedAt time.Time  `json:"started_at"`
+	Until     time.Time  `json:"until"`
+	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+}
+
+type MaintenanceStart struct {
+	EndpointUID        string
+	InstanceGeneration int64
+	Until              time.Time
+	Reason             string
 }
 
 type Receipt struct {

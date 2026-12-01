@@ -18,6 +18,12 @@ curl -fsS "$east/v1/imports/default/catalog"
 curl -fsS "$west/v1/imports/default/catalog"
 json_post "$east" /v1/imports/default/catalog/probe '{}'
 json_post "$west" /v1/imports/default/catalog/probe '{}'
+
+# Take the east instance out of use on consumer-east only. West keeps serving it.
+json_post "$east" /v1/imports/default/catalog/maintenance '{"endpoint_uid":"catalog-east-1","instance_generation":1,"duration_seconds":60,"reason":"rolling restart"}'
+curl -fsS "$east/v1/imports/default/catalog"
+curl -fsS "$west/v1/imports/default/catalog"
+
 curl -fsS "$producer/v1/state"
 curl -fsS "$east/v1/state"
 curl -fsS "$west/v1/state"

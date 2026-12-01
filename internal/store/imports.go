@@ -79,6 +79,25 @@ func (s *Store) Import(ctx context.Context, key ServiceKey) (Import, error) {
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return Import{}, err
 		}
+		now := time.Now().UTC()
+		var hold *Maintenance
+		maintenance, err := maintenanceQuery(ctx, s.db, imported.Key, endpoint.UID, endpoint.InstanceGeneration, now)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return Import{}, err
+		}
+		if err == nil {
+			hold = &maintenance
+			status := maintenanceStatus(maintenance)
+			endpoint.Maintenance = &status
+		}
+		// A locally held instance stays projected and keeps being probed, but
+		// it is never usable while the hold is active. Once the hold expires or
+		// is revoked, use requires both the current projection and a live
+		// healthy lease at read time.
+		endpoint.Usable, err = s.endpointUsable(ctx, imported.ID, endpoint.UID, endpoint.InstanceGeneration, hold, now)
+		if err != nil {
+			return Import{}, err
+		}
 		imported.Endpoints = append(imported.Endpoints, endpoint)
 	}
 	return imported, nil
